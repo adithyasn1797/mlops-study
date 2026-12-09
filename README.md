@@ -68,5 +68,10 @@ curl -X POST localhost:9696/predict -H 'Content-Type: application/json' \
   drift (normed Wasserstein) > 0.1 or ≥ 50% of columns drift; a month is *degraded*
   when ≥ 50% of days are flagged or MAE is 20% worse than on the reference data.
   `make monitor-retrain` then retrains on the previous month and validates on the degraded one.
+- **Zone columns are grouped** into the 20 busiest zones plus `other` before drift checks.
+  With ~240 zones and ~1,300 trips a day, comparing every zone flagged drift on every
+  day from sampling noise alone (a random sample of the reference scored ~0.15).
+- **"Share of rows with missing values"** (`share_rows_with_missing`) is the fraction of
+  trips with any missing monitored value, in practice `passenger_count` (~13.5% normally).
 - **pandas is pinned to 2.3.x** because Evidently 0.7 does not work with pandas 3.
 - Settings can be overridden with environment variables (see `taxi_duration/config.py`).

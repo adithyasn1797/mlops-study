@@ -337,7 +337,7 @@
       "id": 6,
       "type": "timeseries",
       "title": "Drifted input columns",
-      "description": "Columns (inputs + prediction) whose distribution drifted vs. the reference.",
+      "description": "Columns (inputs + prediction, 7 total) whose distribution drifted vs. the reference. Zones are compared as the top 20 zones plus 'other'. 4 or more flags the day.",
       "datasource": {
         "type": "postgres",
         "uid": "monitoring-postgres"
@@ -473,8 +473,8 @@
     {
       "id": 8,
       "type": "timeseries",
-      "title": "Share of missing values",
-      "description": "",
+      "title": "Share of rows with missing values",
+      "description": "Trips with at least one missing value in the monitored columns (in practice, passenger_count). Reference (February): about 13.5%.",
       "datasource": {
         "type": "postgres",
         "uid": "monitoring-postgres"
@@ -535,7 +535,7 @@
           "format": "time_series",
           "rawQuery": true,
           "editorMode": "code",
-          "rawSql": "SELECT batch_date AS time, share_missing_values FROM monitoring_metrics WHERE $__timeFilter(batch_date) ORDER BY 1"
+          "rawSql": "SELECT batch_date AS time, share_rows_with_missing FROM monitoring_metrics WHERE $__timeFilter(batch_date) ORDER BY 1"
         }
       ]
     },

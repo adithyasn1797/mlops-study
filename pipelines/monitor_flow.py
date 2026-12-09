@@ -6,7 +6,7 @@ reference data saved by the training flow:
 
 - prediction drift (Evidently ValueDrift on the prediction column)
 - number / share of drifted input columns (Evidently DriftedColumnsCount)
-- share of missing values (Evidently DatasetMissingValueCount)
+- share of rows with at least one missing value (Evidently DatasetMissingValueCount)
 - MAE / RMSE against the actual durations (available for historical data)
 
 Results are upserted into Postgres table ``monitoring_metrics`` (Grafana reads
@@ -39,6 +39,13 @@ DRIFTED_SHARE_THRESHOLD = 0.5
 MAX_DRIFTED_DAYS_SHARE = 0.5
 MAX_MAE_INCREASE = 0.20  # 20% worse than on the reference data
 
+# Zone columns have ~230-250 values, too many for a ~1,300-trip day: even a
+# random sample of the reference itself scores ~0.15 Jensen-Shannon distance,
+# so every day looked drifted. Comparing the busiest zones plus one "other"
+# bucket brings that noise floor down to ~0.06, below the 0.1 threshold.
+TOP_ZONES = 20
+OTHER_ZONE = "other"
+
 CREATE_TABLE = """
 CREATE TABLE IF NOT EXISTS monitoring_metrics (
     batch_date            timestamp NOT NULL,
@@ -47,7 +54,7 @@ CREATE TABLE IF NOT EXISTS monitoring_metrics (
     prediction_drift      double precision,
     num_drifted_columns   integer,
     share_drifted_columns double precision,
-    share_missing_values  double precision,
+    share_rows_with_missing double precision,
     mae                   double precision,
     rmse                  double precision,
     drift_detected        boolean,
@@ -58,15 +65,15 @@ CREATE TABLE IF NOT EXISTS monitoring_metrics (
 
 UPSERT = """
 INSERT INTO monitoring_metrics (batch_date, model_version, row_count, prediction_drift,
-    num_drifted_columns, share_drifted_columns, share_missing_values, mae, rmse, drift_detected)
+    num_drifted_columns, share_drifted_columns, share_rows_with_missing, mae, rmse, drift_detected)
 VALUES (%(batch_date)s, %(model_version)s, %(row_count)s, %(prediction_drift)s,
-    %(num_drifted_columns)s, %(share_drifted_columns)s, %(share_missing_values)s,
+    %(num_drifted_columns)s, %(share_drifted_columns)s, %(share_rows_with_missing)s,
     %(mae)s, %(rmse)s, %(drift_detected)s)
 ON CONFLICT (batch_date, model_version) DO UPDATE SET
     row_count = EXCLUDED.row_count, prediction_drift = EXCLUDED.prediction_drift,
     num_drifted_columns = EXCLUDED.num_drifted_columns,
     share_drifted_columns = EXCLUDED.share_drifted_columns,
-    share_missing_values = EXCLUDED.share_missing_values,
+    share_rows_with_missing = EXCLUDED.share_rows_with_missing,
     mae = EXCLUDED.mae, rmse = EXCLUDED.rmse,
     drift_detected = EXCLUDED.drift_detected, created_at = now()
 """
@@ -77,10 +84,19 @@ DATA_DEFINITION = DataDefinition(
 )
 
 
-def to_dataset(df: pd.DataFrame) -> Dataset:
+def top_zones(reference: pd.DataFrame, n: int = TOP_ZONES) -> dict[str, list[str]]:
+    """The n most common values of each zone column in the reference data."""
+    return {col: reference[col].astype("Int64").astype(str).value_counts().index[:n].tolist()
+            for col in config.MONITOR_CATEGORICAL}
+
+
+def to_dataset(df: pd.DataFrame, zones: dict[str, list[str]] | None = None) -> Dataset:
+    """Evidently dataset; with ``zones``, any zone not listed becomes OTHER_ZONE."""
     frame = df[MONITOR_COLUMNS].copy()
     for col in config.MONITOR_CATEGORICAL:
         frame[col] = frame[col].astype("Int64").astype(str)
+        if zones is not None:
+            frame[col] = frame[col].where(frame[col].isin(zones[col]), OTHER_ZONE)
     return Dataset.from_pandas(frame, data_definition=DATA_DEFINITION)
 
 
@@ -105,7 +121,7 @@ def extract_metrics(snapshot) -> dict:
         "prediction_drift": float(values["ValueDrift"]),
         "num_drifted_columns": int(values["DriftedColumnsCount"]["count"]),
         "share_drifted_columns": float(values["DriftedColumnsCount"]["share"]),
-        "share_missing_values": float(values["DatasetMissingValueCount"]["share"]),
+        "share_rows_with_missing": float(values["DatasetMissingValueCount"]["share"]),
     }
 
 
@@ -124,6 +140,15 @@ def prepare_database(url: str = config.MONITORING_DB_URL) -> None:
             conn.execute(f'CREATE DATABASE "{dbname}"')
     with psycopg.connect(url, autocommit=True) as conn:
         conn.execute(CREATE_TABLE)
+        # Older tables called this column share_missing_values; it always held
+        # the share of rows (not cells) with a missing value.
+        renamed = conn.execute(
+            "SELECT 1 FROM information_schema.columns"
+            " WHERE table_name = 'monitoring_metrics' AND column_name = 'share_missing_values'"
+        ).fetchone()
+        if renamed:
+            conn.execute("ALTER TABLE monitoring_metrics"
+                         " RENAME COLUMN share_missing_values TO share_rows_with_missing")
 
 
 @task
@@ -147,8 +172,9 @@ def score_month(month: str, model) -> pd.DataFrame:
 
 @task
 def monitor_day(day: pd.Timestamp, batch: pd.DataFrame, reference: pd.DataFrame,
-                model_version: str) -> dict:
-    snapshot = build_report().run(current_data=to_dataset(batch), reference_data=to_dataset(reference))
+                model_version: str, zones: dict[str, list[str]]) -> dict:
+    snapshot = build_report().run(current_data=to_dataset(batch, zones),
+                                  reference_data=to_dataset(reference, zones))
     row = {
         "batch_date": day.to_pydatetime(),
         "model_version": model_version,
@@ -169,10 +195,12 @@ def write_metrics(rows: list[dict], url: str = config.MONITORING_DB_URL) -> None
 
 
 @task
-def save_month_report(month: str, current: pd.DataFrame, reference: pd.DataFrame) -> str:
+def save_month_report(month: str, current: pd.DataFrame, reference: pd.DataFrame,
+                      zones: dict[str, list[str]]) -> str:
     out_dir = config.REPORTS_DIR / "monitoring"
     out_dir.mkdir(parents=True, exist_ok=True)
-    snapshot = build_report().run(current_data=to_dataset(current), reference_data=to_dataset(reference))
+    snapshot = build_report().run(current_data=to_dataset(current, zones),
+                                  reference_data=to_dataset(reference, zones))
     path = out_dir / f"drift_{month}.html"
     snapshot.save_html(str(path))
     return str(path)
@@ -197,11 +225,12 @@ def monitor_flow(month: str = "2026-03", retrain_on_drift: bool = False) -> dict
     prepare_database()
     model, meta, reference = load_model_and_reference()
     scored = score_month(month, model)
+    zones = top_zones(reference)
 
-    rows = [monitor_day(day, batch, reference, meta["version"])
+    rows = [monitor_day(day, batch, reference, meta["version"], zones)
             for day, batch in scored.groupby("batch_date")]
     write_metrics(rows)
-    report_path = save_month_report(month, scored, reference)
+    report_path = save_month_report(month, scored, reference, zones)
 
     verdict = assess(rows, meta["reference_mae"])
     logger.info("Month %s: %s", month, verdict)
