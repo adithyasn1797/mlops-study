@@ -1,0 +1,7 @@
+*
+!requirements-serve.txt
+!taxi_duration/
+!predict.py
+!models/model.pkl
+!models/model_meta.json
+**/__pycache__
