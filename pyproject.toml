@@ -1,0 +1,59 @@
+[project]
+name = "mlops-study"
+version = "0.1.0"
+description = "NYC green-taxi trip-duration model: training, serving and monitoring"
+readme = "README.md"
+requires-python = ">=3.14,<3.15"
+# Runtime of the prediction service: all that the Docker image installs.
+# Training uses the same versions (one lockfile), so the pickled pipeline always loads.
+dependencies = [
+    "scikit-learn>=1.9",
+    "xgboost-cpu>=3.4",            # CPU-only build: same `xgboost` module, without ~300 MB of CUDA libs
+    "pandas>=2.3,<3",              # Evidently 0.7 does not support pandas 3 yet
+    "numpy>=2.5",
+    "joblib>=1.6",
+    "fastapi>=0.165",              # capped by Prefect, which shares the lockfile
+    "uvicorn[standard]>=0.38",
+    "python-multipart>=0.0.20",    # HTML form on the service's home page
+    "psycopg[binary,pool]>=3.3",
+    "prometheus-fastapi-instrumentator>=7",
+    "prometheus-client>=0.21",
+]
+
+[dependency-groups]
+# Training and monitoring flows.
+pipeline = [
+    "mlflow>=3.19",
+    "evidently>=0.7.23",
+    "prefect>=3.9",
+    "pyarrow>=26",
+]
+dev = [
+    "pytest>=9",
+    "httpx>=0.28",                 # FastAPI TestClient
+    "ruff>=0.17",
+]
+notebooks = [
+    "jupyter",
+    "ipykernel",
+    "seaborn",
+    "matplotlib",
+    "hyperopt",
+]
+
+[tool.uv]
+package = false                    # an application, not a library to build
+default-groups = ["pipeline", "dev", "notebooks"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q -p no:warnings"
+
+[tool.ruff]
+line-length = 110
+target-version = "py314"
+extend-exclude = ["*.ipynb", "backup", "intro"]
+
+[tool.ruff.lint]
+# pycodestyle, pyflakes, isort, pyupgrade, bugbear, simplify
+select = ["E", "F", "I", "UP", "B", "SIM"]

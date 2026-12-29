@@ -1,4 +1,5 @@
 """Project settings. Every value can be overridden with an environment variable."""
+
 import os
 from pathlib import Path
 
@@ -20,9 +21,7 @@ MODEL_NAME = os.getenv("MLFLOW_MODEL_NAME", "nyc-taxi-regressor")
 PRODUCTION_ALIAS = "production"
 
 # Postgres that Grafana reads from (see docker-compose.yml).
-MONITORING_DB_URL = os.getenv(
-    "MONITORING_DB_URL", "postgresql://postgres:example@localhost:5432/monitoring"
-)
+MONITORING_DB_URL = os.getenv("MONITORING_DB_URL", "postgresql://postgres:example@localhost:5432/monitoring")
 
 # Cleaning rules shared by training and monitoring.
 MIN_DURATION, MAX_DURATION = 1, 60  # minutes

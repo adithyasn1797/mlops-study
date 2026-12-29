@@ -1,29 +1,36 @@
-"""Prediction web service.
+"""Prediction web service (FastAPI).
 
 Serves the model exported by the training flow (models/model.pkl, a full
-sklearn Pipeline including feature engineering). If PREDICTIONS_DB_URL is set,
-every prediction is also logged to Postgres for online monitoring in Grafana.
+sklearn Pipeline including feature engineering).
 
-Run locally:  python predict.py          (or: gunicorn --bind=0.0.0.0:9696 predict:app)
+Observability:
+- GET /metrics: Prometheus metrics (request rate, latency, errors, plus the
+  model's inputs and predictions), scraped by Prometheus and shown in Grafana.
+- If PREDICTIONS_DB_URL is set, every prediction is also written to Postgres,
+  after the response is sent. That table is the raw data for drift analysis.
+
+Run locally:  uv run uvicorn predict:app --port 9696 --reload
+Docs:         http://localhost:9696/docs
 """
+
 import html
 import json
 import logging
-import math
 import os
+from contextlib import asynccontextmanager
+from typing import Annotated
 
 import joblib
 import pandas as pd
-from flask import Flask, jsonify, request
+from fastapi import APIRouter, BackgroundTasks, FastAPI, Form, Request
+from fastapi.responses import HTMLResponse
+from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
+from prometheus_fastapi_instrumentator import Instrumentator
+from pydantic import BaseModel, Field, ValidationError
 
 from taxi_duration import config
 
 log = logging.getLogger("duration-prediction")
-
-model = joblib.load(config.MODEL_PATH)
-MODEL_META = json.loads(config.MODEL_META_PATH.read_text()) if config.MODEL_META_PATH.exists() else {}
-MODEL_VERSION = MODEL_META.get("version", "unknown")
-PREDICTIONS_DB_URL = os.getenv("PREDICTIONS_DB_URL")
 
 CREATE_PREDICTIONS = """
 CREATE TABLE IF NOT EXISTS predictions (
@@ -38,106 +45,189 @@ CREATE TABLE IF NOT EXISTS predictions (
 """
 
 
-class InvalidRide(ValueError):
-    pass
+class Ride(BaseModel):
+    PULocationID: int = Field(description="Pickup taxi zone ID", examples=[130])
+    DOLocationID: int = Field(description="Dropoff taxi zone ID", examples=[205])
+    trip_distance: float = Field(
+        gt=0,
+        le=config.MAX_TRIP_DISTANCE,
+        allow_inf_nan=False,
+        description="Trip distance in miles",
+        examples=[3.2],
+    )
 
 
-def parse_ride(data) -> dict:
-    if not isinstance(data, dict):
-        raise InvalidRide("Expected a JSON object")
-    try:
-        ride = {
-            "PULocationID": int(data["PULocationID"]),
-            "DOLocationID": int(data["DOLocationID"]),
-            "trip_distance": float(data["trip_distance"]),
-        }
-    except KeyError as e:
-        raise InvalidRide(f"Missing field: {e.args[0]}") from None
-    except (TypeError, ValueError):
-        raise InvalidRide("PULocationID/DOLocationID must be integers, trip_distance a number") from None
-    if not math.isfinite(ride["trip_distance"]) or not 0 < ride["trip_distance"] <= config.MAX_TRIP_DISTANCE:
-        raise InvalidRide(f"trip_distance must be in (0, {config.MAX_TRIP_DISTANCE}]")
-    return ride
+class Prediction(BaseModel):
+    duration: float = Field(description="Predicted trip duration in minutes")
+    model_version: str
 
 
-def predict(ride: dict) -> float:
-    return float(model.predict(pd.DataFrame([ride]))[0])
+class Health(BaseModel):
+    status: str
+    model_version: str
 
 
-_table_ready = False
+class ModelMetrics:
+    """Model-level metrics, next to the HTTP metrics from the instrumentator.
+
+    Histograms of inputs and outputs give a live view of drift between the
+    daily batch reports: e.g. the median predicted duration over the last hour.
+    """
+
+    def __init__(self, registry: CollectorRegistry):
+        self.predictions = Histogram(
+            "taxi_predicted_duration_minutes",
+            "Predicted trip duration",
+            buckets=(2, 5, 7.5, 10, 12.5, 15, 20, 25, 30, 40, 50, 60, 90),
+            registry=registry,
+        )
+        self.trip_distance = Histogram(
+            "taxi_trip_distance_miles",
+            "trip_distance of incoming requests",
+            buckets=(0.5, 1, 2, 3, 5, 7.5, 10, 15, 20, 30, 50, 100),
+            registry=registry,
+        )
+        self.model_info = Gauge(
+            "taxi_model_info", "Model being served (value is always 1)", ["model_version"], registry=registry
+        )
+        self.log_failures = Counter(
+            "taxi_prediction_log_failures_total",
+            "Predictions that could not be written to Postgres",
+            registry=registry,
+        )
 
 
-def log_prediction(ride: dict, prediction: float) -> None:
-    """Best effort: monitoring must never break serving."""
-    global _table_ready
-    if not PREDICTIONS_DB_URL:
+def open_prediction_log(url: str | None):
+    """A connection pool for prediction logging, or None when logging is off."""
+    if not url:
+        return None
+    from psycopg_pool import ConnectionPool
+
+    # open(wait=False): the service starts even if Postgres is down.
+    pool = ConnectionPool(url, min_size=1, max_size=4, open=False, kwargs={"autocommit": True})
+    pool.open(wait=False)
+    return pool
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app.state.model = joblib.load(config.MODEL_PATH)
+    meta = json.loads(config.MODEL_META_PATH.read_text()) if config.MODEL_META_PATH.exists() else {}
+    app.state.model_version = meta.get("version", "unknown")
+    app.state.metrics.model_info.labels(model_version=app.state.model_version).set(1)
+    app.state.pool = open_prediction_log(os.getenv("PREDICTIONS_DB_URL"))
+    app.state.table_ready = False
+    yield
+    if app.state.pool is not None:
+        app.state.pool.close()
+
+
+def predict_duration(request: Request, ride: Ride) -> float:
+    duration = float(request.app.state.model.predict(pd.DataFrame([ride.model_dump()]))[0])
+    metrics = request.app.state.metrics
+    metrics.predictions.observe(duration)
+    metrics.trip_distance.observe(ride.trip_distance)
+    return duration
+
+
+def log_prediction(state, ride: Ride, prediction: float) -> None:
+    """Runs as a background task: monitoring must never slow down or break serving."""
+    if state.pool is None:
         return
     try:
-        import psycopg
-        with psycopg.connect(PREDICTIONS_DB_URL, autocommit=True, connect_timeout=2) as conn:
-            if not _table_ready:
+        with state.pool.connection(timeout=2) as conn:
+            if not state.table_ready:
                 conn.execute(CREATE_PREDICTIONS)
-                _table_ready = True
+                state.table_ready = True
             conn.execute(
                 "INSERT INTO predictions (model_version, pu_location, do_location, trip_distance, prediction)"
                 " VALUES (%s, %s, %s, %s, %s)",
-                (MODEL_VERSION, ride["PULocationID"], ride["DOLocationID"], ride["trip_distance"], prediction),
+                (state.model_version, ride.PULocationID, ride.DOLocationID, ride.trip_distance, prediction),
             )
     except Exception:
+        state.metrics.log_failures.inc()
         log.exception("Could not log prediction")
 
 
-app = Flask("duration-prediction")
+router = APIRouter()
 
 
-@app.get("/health")
-def health():
-    return jsonify({"status": "ok", "model_version": MODEL_VERSION})
+# Plain `def` endpoints: FastAPI runs them in a thread pool, which suits
+# CPU-bound model calls and the blocking Postgres driver.
+@router.get("/health")
+def health(request: Request) -> Health:
+    return Health(status="ok", model_version=request.app.state.model_version)
 
 
-@app.post("/predict")
-def predict_endpoint():
+@router.post("/predict")
+def predict(ride: Ride, request: Request, background: BackgroundTasks) -> Prediction:
+    duration = predict_duration(request, ride)
+    background.add_task(log_prediction, request.app.state, ride, duration)
+    return Prediction(duration=duration, model_version=request.app.state.model_version)
+
+
+PAGE = """<!doctype html>
+<html>
+  <head><title>Taxi Duration Prediction</title></head>
+  <body>
+    <h1>NYC Taxi Duration Prediction</h1>
+    <p>Model version: {version} &middot; <a href="/docs">API docs</a></p>
+    <form method="post">
+      <label>Pickup Location ID: <input type="number" name="PULocationID" required></label><br><br>
+      <label>Dropoff Location ID: <input type="number" name="DOLocationID" required></label><br><br>
+      <label>Trip Distance (miles):
+        <input type="number" step="0.01" name="trip_distance" min="0.01" required></label><br><br>
+      <button type="submit">Predict Duration</button>
+    </form>
+    {result}
+  </body>
+</html>"""
+
+
+def page(request: Request, result: str = "") -> HTMLResponse:
+    return HTMLResponse(PAGE.format(version=html.escape(request.app.state.model_version), result=result))
+
+
+@router.get("/", response_class=HTMLResponse, include_in_schema=False)
+def home(request: Request):
+    return page(request)
+
+
+@router.post("/", response_class=HTMLResponse, include_in_schema=False)
+def home_predict(
+    request: Request,
+    background: BackgroundTasks,
+    PULocationID: Annotated[str, Form()],
+    DOLocationID: Annotated[str, Form()],
+    trip_distance: Annotated[str, Form()],
+):
     try:
-        ride = parse_ride(request.get_json(silent=True))
-    except InvalidRide as e:
-        return jsonify({"error": str(e)}), 400
-    duration = predict(ride)
-    log_prediction(ride, duration)
-    return jsonify({"duration": duration, "model_version": MODEL_VERSION})
+        ride = Ride(PULocationID=PULocationID, DOLocationID=DOLocationID, trip_distance=trip_distance)
+    except ValidationError as e:
+        errors = "; ".join(f"{err['loc'][0]}: {err['msg']}" for err in e.errors())
+        return page(request, f"<p style='color:#b00'>{html.escape(errors)}</p>")
+    duration = predict_duration(request, ride)
+    background.add_task(log_prediction, request.app.state, ride, duration)
+    return page(request, f"<h2>Predicted duration: {duration:.2f} minutes</h2>")
 
 
-@app.route("/", methods=["GET", "POST"])
-def home():
-    result = ""
-    if request.method == "POST":
-        try:
-            ride = parse_ride(request.form.to_dict())
-            duration = predict(ride)
-            log_prediction(ride, duration)
-            result = f"<h2>Predicted duration: {duration:.2f} minutes</h2>"
-        except InvalidRide as e:
-            result = f"<p style='color:#b00'>{html.escape(str(e))}</p>"
+def create_app(registry: CollectorRegistry | None = None) -> FastAPI:
+    """Build the service. Each app gets its own metrics registry (tests create several)."""
+    registry = registry or CollectorRegistry()
+    app = FastAPI(title="NYC Taxi Duration Prediction", version="1.0", lifespan=lifespan)
+    app.state.metrics = ModelMetrics(registry)
+    app.include_router(router)
 
-    return f"""
-    <html>
-        <head><title>Taxi Duration Prediction</title></head>
-        <body>
-            <h1>NYC Taxi Duration Prediction</h1>
-            <p>Model version: {html.escape(MODEL_VERSION)}</p>
-            <form method="POST">
-                <label>Pickup Location ID:</label>
-                <input type="number" name="PULocationID" required><br><br>
-                <label>Dropoff Location ID:</label>
-                <input type="number" name="DOLocationID" required><br><br>
-                <label>Trip Distance (miles):</label>
-                <input type="number" step="0.01" name="trip_distance" min="0.01" required><br><br>
-                <button type="submit">Predict Duration</button>
-            </form>
-            {result}
-        </body>
-    </html>
-    """
+    # Standard HTTP metrics: http_requests_total{handler,method,status} and
+    # http_request_duration_seconds{handler,method} (histogram).
+    Instrumentator(
+        excluded_handlers=["/metrics", "/health"],  # scrapes and probes would swamp real traffic
+        registry=registry,
+    ).instrument(
+        app,
+        latency_lowr_buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5),
+    ).expose(app, include_in_schema=False)
+    return app
 
 
-if __name__ == "__main__":
-    app.run(debug=True, host="0.0.0.0", port=9696)
+app = create_app()

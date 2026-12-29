@@ -4,6 +4,7 @@ The exported model is a scikit-learn Pipeline:
     raw columns -> feature dicts -> DictVectorizer -> regressor
 so the vectorizer can never get separated from the model it was fitted with.
 """
+
 import numpy as np
 import pandas as pd
 from sklearn.feature_extraction import DictVectorizer
@@ -21,10 +22,12 @@ def to_feature_dicts(df) -> list[dict]:
         raise ValueError(f"Missing model inputs: {missing}")
     pu = pd.to_numeric(df["PULocationID"]).astype("int64").astype(str)
     do = pd.to_numeric(df["DOLocationID"]).astype("int64").astype(str)
-    out = pd.DataFrame({
-        "PU_DO": pu + "_" + do,
-        "trip_distance": pd.to_numeric(df["trip_distance"]).astype(float),
-    })
+    out = pd.DataFrame(
+        {
+            "PU_DO": pu + "_" + do,
+            "trip_distance": pd.to_numeric(df["trip_distance"]).astype(float),
+        }
+    )
     return out.to_dict(orient="records")
 
 
@@ -37,9 +40,11 @@ def _int32_indices(X):
 
 
 def build_pipeline(estimator) -> Pipeline:
-    return Pipeline([
-        ("features", FunctionTransformer(to_feature_dicts)),
-        ("vectorizer", DictVectorizer()),
-        ("int32", FunctionTransformer(_int32_indices, accept_sparse=True)),
-        ("model", estimator),
-    ])
+    return Pipeline(
+        [
+            ("features", FunctionTransformer(to_feature_dicts)),
+            ("vectorizer", DictVectorizer()),
+            ("int32", FunctionTransformer(_int32_indices, accept_sparse=True)),
+            ("model", estimator),
+        ]
+    )

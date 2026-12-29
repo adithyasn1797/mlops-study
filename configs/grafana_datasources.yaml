@@ -15,3 +15,11 @@ datasources:
       postgresVersion: 1600
     secureJsonData:
       password: example
+
+  - name: Prometheus
+    type: prometheus
+    uid: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    jsonData:
+      timeInterval: 5s

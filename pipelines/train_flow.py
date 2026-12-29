@@ -9,17 +9,20 @@
 
 Run:  python -m pipelines.train_flow --train-month 2026-01 --val-month 2026-02
 """
+
 import argparse
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import joblib
 import mlflow
 import mlflow.sklearn
 import pandas as pd
+import sklearn
+import xgboost
+from mlflow import MlflowClient
 from mlflow.exceptions import MlflowException
 from mlflow.models import infer_signature
-from mlflow.tracking import MlflowClient
 from prefect import flow, get_run_logger, task
 from sklearn.linear_model import LinearRegression
 from sklearn.metrics import mean_absolute_error, root_mean_squared_error
@@ -32,8 +35,14 @@ from taxi_duration.features import build_pipeline
 CANDIDATES = {
     "linear_regression": lambda: LinearRegression(),
     "xgboost": lambda: XGBRegressor(
-        n_estimators=400, max_depth=8, learning_rate=0.08, min_child_weight=2,
-        subsample=0.9, colsample_bytree=0.9, n_jobs=-1, random_state=42,
+        n_estimators=400,
+        max_depth=8,
+        learning_rate=0.08,
+        min_child_weight=2,
+        subsample=0.9,
+        colsample_bytree=0.9,
+        n_jobs=-1,
+        random_state=42,
     ),
 }
 
@@ -44,6 +53,15 @@ TRUSTED_TYPES = [
     "xgboost.core.Booster",
     "xgboost.sklearn.XGBRegressor",
 ]
+
+# A pickled model is only supported by the library versions it was saved with.
+# When these change (e.g. after `uv lock --upgrade`), a retrained model replaces
+# production if it is within this fraction of production's RMSE.
+LIBRARY_CHANGE_TOLERANCE = 0.01
+
+
+def library_versions() -> dict[str, str]:
+    return {"sklearn_version": sklearn.__version__, "xgboost_version": xgboost.__version__}
 
 
 def setup_mlflow() -> MlflowClient:
@@ -69,17 +87,27 @@ def load_data(month: str) -> pd.DataFrame:
 
 
 @task
-def train_candidate(name: str, df_train: pd.DataFrame, df_val: pd.DataFrame,
-                    train_month: str, val_month: str) -> dict:
+def train_candidate(
+    name: str, df_train: pd.DataFrame, df_val: pd.DataFrame, train_month: str, val_month: str
+) -> dict:
     logger = get_run_logger()
     estimator = CANDIDATES[name]()
     with mlflow.start_run(run_name=name) as run:
-        mlflow.set_tags({"model": name, "pipeline": "train_flow", "metric_definition": "rmse_v3"})
-        mlflow.log_params({"train_month": train_month, "val_month": val_month,
-                           "train_rows": len(df_train), "val_rows": len(df_val),
-                           "max_trip_distance": config.MAX_TRIP_DISTANCE})
-        mlflow.log_params({f"model__{k}": v for k, v in estimator.get_params().items()
-                           if v is not None and not callable(v)})
+        mlflow.set_tags(
+            {"model": name, "pipeline": "train_flow", "metric_definition": "rmse_v3", **library_versions()}
+        )
+        mlflow.log_params(
+            {
+                "train_month": train_month,
+                "val_month": val_month,
+                "train_rows": len(df_train),
+                "val_rows": len(df_val),
+                "max_trip_distance": config.MAX_TRIP_DISTANCE,
+            }
+        )
+        mlflow.log_params(
+            {f"model__{k}": v for k, v in estimator.get_params().items() if v is not None and not callable(v)}
+        )
 
         pipeline = build_pipeline(estimator)
         pipeline.fit(df_train[config.MODEL_INPUTS], df_train[config.TARGET])
@@ -88,7 +116,8 @@ def train_candidate(name: str, df_train: pd.DataFrame, df_val: pd.DataFrame,
 
         sample = df_val[config.MODEL_INPUTS].head(5)
         info = mlflow.sklearn.log_model(
-            sk_model=pipeline, name="model",
+            sk_model=pipeline,
+            name="model",
             signature=infer_signature(sample, pipeline.predict(sample)),
             input_example=sample,
             code_paths=[str(config.ROOT / "taxi_duration")],
@@ -98,30 +127,51 @@ def train_candidate(name: str, df_train: pd.DataFrame, df_val: pd.DataFrame,
     return {"name": name, "run_id": run.info.run_id, "model_uri": info.model_uri, **metrics}
 
 
+def decide_promotion(new_rmse: float, current_rmse: float, same_libraries: bool) -> tuple[bool, str]:
+    """Should a new model replace production? Returns (promote, reason)."""
+    if new_rmse < current_rmse:
+        return True, f"RMSE {new_rmse:.3f} < {current_rmse:.3f}"
+    if not same_libraries and new_rmse <= current_rmse * (1 + LIBRARY_CHANGE_TOLERANCE):
+        return True, (
+            f"trained with other library versions; new RMSE {new_rmse:.3f} "
+            f"is within {LIBRARY_CHANGE_TOLERANCE:.0%} of {current_rmse:.3f}"
+        )
+    return False, f"RMSE {current_rmse:.3f} <= new {new_rmse:.3f}"
+
+
 @task
 def register_and_promote(best: dict, df_val: pd.DataFrame, client: MlflowClient) -> dict:
-    """Register the best run; move the production alias only if it is better."""
+    """Register the best run; move the production alias only if it should replace production."""
     logger = get_run_logger()
     version = mlflow.register_model(best["model_uri"], config.MODEL_NAME)
     client.set_model_version_tag(config.MODEL_NAME, version.version, "val_rmse", f"{best['rmse']:.4f}")
 
     try:
         current = client.get_model_version_by_alias(config.MODEL_NAME, config.PRODUCTION_ALIAS)
+    except MlflowException:
+        current = None
+
+    if current is None:
+        promoted, reason = True, "no production model yet"
+    else:
         current_model = mlflow.sklearn.load_model(f"models:/{config.MODEL_NAME}/{current.version}")
         current_rmse = evaluate(current_model, df_val)["rmse"]
-    except MlflowException:
-        current, current_rmse = None, float("inf")
+        current_tags = client.get_run(current.run_id).data.tags
+        same_libraries = all(current_tags.get(k) == v for k, v in library_versions().items())
+        promoted, reason = decide_promotion(best["rmse"], current_rmse, same_libraries)
+        reason = f"v{current.version}: {reason}"
 
-    promoted = best["rmse"] < current_rmse
     if promoted:
         client.set_registered_model_alias(config.MODEL_NAME, config.PRODUCTION_ALIAS, version.version)
-        logger.info("Promoted version %s to @%s (RMSE %.3f < %.3f)",
-                    version.version, config.PRODUCTION_ALIAS, best["rmse"], current_rmse)
+        logger.info("Promoted version %s to @%s (%s)", version.version, config.PRODUCTION_ALIAS, reason)
     else:
-        logger.info("Kept version %s as @%s (its RMSE %.3f <= new %.3f)",
-                    current.version, config.PRODUCTION_ALIAS, current_rmse, best["rmse"])
-    return {"registered_version": version.version, "promoted": promoted,
-            "production_version": version.version if promoted else current.version}
+        logger.info("Kept version %s as @%s (%s)", current.version, config.PRODUCTION_ALIAS, reason)
+    return {
+        "registered_version": version.version,
+        "promoted": promoted,
+        "reason": reason,
+        "production_version": version.version if promoted else current.version,
+    }
 
 
 @task
@@ -141,7 +191,7 @@ def export_production(df_val: pd.DataFrame, client: MlflowClient) -> dict:
         "model_name": config.MODEL_NAME,
         "version": str(version.version),
         "run_id": version.run_id,
-        "exported_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "exported_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "reference_rows": len(reference),
         **{f"reference_{k}": v for k, v in evaluate(model, reference).items()},
     }
@@ -151,8 +201,9 @@ def export_production(df_val: pd.DataFrame, client: MlflowClient) -> dict:
 
 
 @flow(name="train-taxi-duration")
-def train_flow(train_month: str = "2026-01", val_month: str = "2026-02",
-               candidates: tuple[str, ...] = tuple(CANDIDATES)) -> dict:
+def train_flow(
+    train_month: str = "2026-01", val_month: str = "2026-02", candidates: tuple[str, ...] = tuple(CANDIDATES)
+) -> dict:
     client = setup_mlflow()
     df_train = load_data(train_month)
     df_val = load_data(val_month)
@@ -167,9 +218,15 @@ def train_flow(train_month: str = "2026-01", val_month: str = "2026-02",
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("--train-month", default="2026-01")
     parser.add_argument("--val-month", default="2026-02")
     parser.add_argument("--candidates", nargs="+", choices=list(CANDIDATES), default=list(CANDIDATES))
     args = parser.parse_args()
-    print(json.dumps(train_flow(args.train_month, args.val_month, tuple(args.candidates)), indent=2, default=str))
+    print(
+        json.dumps(
+            train_flow(args.train_month, args.val_month, tuple(args.candidates)), indent=2, default=str
+        )
+    )

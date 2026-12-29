@@ -26,7 +26,7 @@ def test_feature_dicts_missing_column():
 
 def test_clean_drops_bad_rows(trips):
     bad = trips.head(3).copy()
-    bad.loc[bad.index[0], "trip_distance"] = 86_000           # data-entry error
+    bad.loc[bad.index[0], "trip_distance"] = 86_000  # data-entry error
     bad.loc[bad.index[1], "lpep_pickup_datetime"] = pd.Timestamp("2009-01-01")  # wrong month
     bad.loc[bad.index[2], "lpep_dropoff_datetime"] = bad.loc[bad.index[2], "lpep_pickup_datetime"]  # 0 min
     out = clean(pd.concat([trips, bad]), month="2026-03")

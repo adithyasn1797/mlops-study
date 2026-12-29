@@ -1,5 +1,7 @@
 *
-!requirements-serve.txt
+!pyproject.toml
+!uv.lock
+!.python-version
 !taxi_duration/
 !predict.py
 !models/model.pkl

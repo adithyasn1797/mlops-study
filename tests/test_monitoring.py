@@ -50,8 +50,9 @@ def zone_trips(n, seed, zone_weights=None):
 
 
 def drifted_zone_columns(ref, cur, zones):
-    snapshot = Report([ValueDrift(column=c, method="jensenshannon") for c in ("PULocationID", "DOLocationID")]
-                      ).run(current_data=to_dataset(cur, zones), reference_data=to_dataset(ref, zones))
+    snapshot = Report(
+        [ValueDrift(column=c, method="jensenshannon") for c in ("PULocationID", "DOLocationID")]
+    ).run(current_data=to_dataset(cur, zones), reference_data=to_dataset(ref, zones))
     return [m["value"] for m in snapshot.dict()["metrics"]]
 
 

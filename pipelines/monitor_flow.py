@@ -15,6 +15,7 @@ If the month looks degraded, it can trigger the training flow (--retrain-on-drif
 
 Run:  python -m pipelines.monitor_flow --month 2026-03
 """
+
 import argparse
 import json
 
@@ -86,8 +87,10 @@ DATA_DEFINITION = DataDefinition(
 
 def top_zones(reference: pd.DataFrame, n: int = TOP_ZONES) -> dict[str, list[str]]:
     """The n most common values of each zone column in the reference data."""
-    return {col: reference[col].astype("Int64").astype(str).value_counts().index[:n].tolist()
-            for col in config.MONITOR_CATEGORICAL}
+    return {
+        col: reference[col].astype("Int64").astype(str).value_counts().index[:n].tolist()
+        for col in config.MONITOR_CATEGORICAL
+    }
 
 
 def to_dataset(df: pd.DataFrame, zones: dict[str, list[str]] | None = None) -> Dataset:
@@ -104,13 +107,19 @@ def build_report() -> Report:
     # Drift methods are pinned: by default Evidently picks a method by sample size
     # (a K-S p-value under 1000 rows, where *low* means drift), so scores from
     # small and large days would not be comparable on one chart.
-    return Report([
-        RowCount(),
-        ValueDrift(column="prediction", method="wasserstein", threshold=PREDICTION_DRIFT_THRESHOLD),
-        DriftedColumnsCount(columns=MONITOR_COLUMNS, drift_share=DRIFTED_SHARE_THRESHOLD,
-                            num_method="wasserstein", cat_method="jensenshannon"),
-        DatasetMissingValueCount(columns=MONITOR_COLUMNS),
-    ])
+    return Report(
+        [
+            RowCount(),
+            ValueDrift(column="prediction", method="wasserstein", threshold=PREDICTION_DRIFT_THRESHOLD),
+            DriftedColumnsCount(
+                columns=MONITOR_COLUMNS,
+                drift_share=DRIFTED_SHARE_THRESHOLD,
+                num_method="wasserstein",
+                cat_method="jensenshannon",
+            ),
+            DatasetMissingValueCount(columns=MONITOR_COLUMNS),
+        ]
+    )
 
 
 def extract_metrics(snapshot) -> dict:
@@ -147,8 +156,9 @@ def prepare_database(url: str = config.MONITORING_DB_URL) -> None:
             " WHERE table_name = 'monitoring_metrics' AND column_name = 'share_missing_values'"
         ).fetchone()
         if renamed:
-            conn.execute("ALTER TABLE monitoring_metrics"
-                         " RENAME COLUMN share_missing_values TO share_rows_with_missing")
+            conn.execute(
+                "ALTER TABLE monitoring_metrics RENAME COLUMN share_missing_values TO share_rows_with_missing"
+            )
 
 
 @task
@@ -171,10 +181,16 @@ def score_month(month: str, model) -> pd.DataFrame:
 
 
 @task
-def monitor_day(day: pd.Timestamp, batch: pd.DataFrame, reference: pd.DataFrame,
-                model_version: str, zones: dict[str, list[str]]) -> dict:
-    snapshot = build_report().run(current_data=to_dataset(batch, zones),
-                                  reference_data=to_dataset(reference, zones))
+def monitor_day(
+    day: pd.Timestamp,
+    batch: pd.DataFrame,
+    reference: pd.DataFrame,
+    model_version: str,
+    zones: dict[str, list[str]],
+) -> dict:
+    snapshot = build_report().run(
+        current_data=to_dataset(batch, zones), reference_data=to_dataset(reference, zones)
+    )
     row = {
         "batch_date": day.to_pydatetime(),
         "model_version": model_version,
@@ -182,8 +198,10 @@ def monitor_day(day: pd.Timestamp, batch: pd.DataFrame, reference: pd.DataFrame,
         "mae": float(mean_absolute_error(batch[config.TARGET], batch["prediction"])),
         "rmse": float(root_mean_squared_error(batch[config.TARGET], batch["prediction"])),
     }
-    row["drift_detected"] = bool(row["prediction_drift"] > PREDICTION_DRIFT_THRESHOLD
-                                 or row["share_drifted_columns"] >= DRIFTED_SHARE_THRESHOLD)
+    row["drift_detected"] = bool(
+        row["prediction_drift"] > PREDICTION_DRIFT_THRESHOLD
+        or row["share_drifted_columns"] >= DRIFTED_SHARE_THRESHOLD
+    )
     return row
 
 
@@ -195,12 +213,14 @@ def write_metrics(rows: list[dict], url: str = config.MONITORING_DB_URL) -> None
 
 
 @task
-def save_month_report(month: str, current: pd.DataFrame, reference: pd.DataFrame,
-                      zones: dict[str, list[str]]) -> str:
+def save_month_report(
+    month: str, current: pd.DataFrame, reference: pd.DataFrame, zones: dict[str, list[str]]
+) -> str:
     out_dir = config.REPORTS_DIR / "monitoring"
     out_dir.mkdir(parents=True, exist_ok=True)
-    snapshot = build_report().run(current_data=to_dataset(current, zones),
-                                  reference_data=to_dataset(reference, zones))
+    snapshot = build_report().run(
+        current_data=to_dataset(current, zones), reference_data=to_dataset(reference, zones)
+    )
     path = out_dir / f"drift_{month}.html"
     snapshot.save_html(str(path))
     return str(path)
@@ -214,9 +234,13 @@ def assess(rows: list[dict], reference_mae: float) -> dict:
         reasons.append(f"drift on {drifted_days_share:.0%} of days")
     if month_mae > reference_mae * (1 + MAX_MAE_INCREASE):
         reasons.append(f"MAE {month_mae:.2f} vs reference {reference_mae:.2f}")
-    return {"month_mae": month_mae, "reference_mae": reference_mae,
-            "drifted_days_share": drifted_days_share,
-            "degraded": bool(reasons), "reasons": reasons}
+    return {
+        "month_mae": month_mae,
+        "reference_mae": reference_mae,
+        "drifted_days_share": drifted_days_share,
+        "degraded": bool(reasons),
+        "reasons": reasons,
+    }
 
 
 @flow(name="monitor-taxi-duration")
@@ -227,28 +251,39 @@ def monitor_flow(month: str = "2026-03", retrain_on_drift: bool = False) -> dict
     scored = score_month(month, model)
     zones = top_zones(reference)
 
-    rows = [monitor_day(day, batch, reference, meta["version"], zones)
-            for day, batch in scored.groupby("batch_date")]
+    rows = [
+        monitor_day(day, batch, reference, meta["version"], zones)
+        for day, batch in scored.groupby("batch_date")
+    ]
     write_metrics(rows)
     report_path = save_month_report(month, scored, reference, zones)
 
     verdict = assess(rows, meta["reference_mae"])
     logger.info("Month %s: %s", month, verdict)
-    result = {"month": month, "model_version": meta["version"], "days": len(rows),
-              "report": report_path, **verdict}
+    result = {
+        "month": month,
+        "model_version": meta["version"],
+        "days": len(rows),
+        "report": report_path,
+        **verdict,
+    }
 
     if verdict["degraded"]:
-        logger.warning("ALERT: model v%s degraded on %s (%s)", meta["version"], month,
-                       "; ".join(verdict["reasons"]))
+        logger.warning(
+            "ALERT: model v%s degraded on %s (%s)", meta["version"], month, "; ".join(verdict["reasons"])
+        )
         if retrain_on_drift:
             from pipelines.train_flow import train_flow
+
             # Retrain on the month before, validate on the month that degraded.
             result["retraining"] = train_flow(train_month=next_month(month, -1), val_month=month)
     return result
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("--month", nargs="+", default=["2026-03"], help="one or more YYYY-MM months")
     parser.add_argument("--retrain-on-drift", action="store_true")
     args = parser.parse_args()

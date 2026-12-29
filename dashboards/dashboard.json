@@ -7,7 +7,7 @@
   ],
   "editable": true,
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "time": {
     "from": "2026-03-01T00:00:00Z",
     "to": "2026-06-01T00:00:00Z"
@@ -85,7 +85,7 @@
           "format": "table",
           "rawQuery": true,
           "editorMode": "code",
-          "rawSql": "SELECT count(*) FILTER (WHERE drift_detected) AS drifted_days FROM monitoring_metrics WHERE $__timeFilter(batch_date)"
+          "rawSql": "SELECT count(*) FILTER (WHERE drift_detected) AS drifted_days FROM monitoring_metrics WHERE model_version = '$model_version' AND $__timeFilter(batch_date)"
         }
       ]
     },
@@ -143,7 +143,7 @@
           "format": "table",
           "rawQuery": true,
           "editorMode": "code",
-          "rawSql": "SELECT sum(mae*row_count)/NULLIF(sum(row_count),0) AS mae FROM monitoring_metrics WHERE $__timeFilter(batch_date)"
+          "rawSql": "SELECT sum(mae*row_count)/NULLIF(sum(row_count),0) AS mae FROM monitoring_metrics WHERE model_version = '$model_version' AND $__timeFilter(batch_date)"
         }
       ]
     },
@@ -200,14 +200,14 @@
           "format": "table",
           "rawQuery": true,
           "editorMode": "code",
-          "rawSql": "SELECT sum(row_count) AS rows FROM monitoring_metrics WHERE $__timeFilter(batch_date)"
+          "rawSql": "SELECT sum(row_count) AS rows FROM monitoring_metrics WHERE model_version = '$model_version' AND $__timeFilter(batch_date)"
         }
       ]
     },
     {
       "id": 4,
       "type": "stat",
-      "title": "Model version",
+      "title": "Model version (selected)",
       "datasource": {
         "type": "postgres",
         "uid": "monitoring-postgres"
@@ -257,7 +257,7 @@
           "format": "table",
           "rawQuery": true,
           "editorMode": "code",
-          "rawSql": "SELECT model_version FROM monitoring_metrics WHERE $__timeFilter(batch_date) ORDER BY batch_date DESC LIMIT 1"
+          "rawSql": "SELECT model_version FROM monitoring_metrics WHERE model_version = '$model_version' AND $__timeFilter(batch_date) ORDER BY batch_date DESC LIMIT 1"
         }
       ]
     },
@@ -329,7 +329,7 @@
           "format": "time_series",
           "rawQuery": true,
           "editorMode": "code",
-          "rawSql": "SELECT batch_date AS time, prediction_drift FROM monitoring_metrics WHERE $__timeFilter(batch_date) ORDER BY 1"
+          "rawSql": "SELECT batch_date AS time, prediction_drift FROM monitoring_metrics WHERE model_version = '$model_version' AND $__timeFilter(batch_date) ORDER BY 1"
         }
       ]
     },
@@ -397,7 +397,7 @@
           "format": "time_series",
           "rawQuery": true,
           "editorMode": "code",
-          "rawSql": "SELECT batch_date AS time, num_drifted_columns FROM monitoring_metrics WHERE $__timeFilter(batch_date) ORDER BY 1"
+          "rawSql": "SELECT batch_date AS time, num_drifted_columns FROM monitoring_metrics WHERE model_version = '$model_version' AND $__timeFilter(batch_date) ORDER BY 1"
         }
       ]
     },
@@ -466,7 +466,7 @@
           "format": "time_series",
           "rawQuery": true,
           "editorMode": "code",
-          "rawSql": "SELECT batch_date AS time, mae, rmse FROM monitoring_metrics WHERE $__timeFilter(batch_date) ORDER BY 1"
+          "rawSql": "SELECT batch_date AS time, mae, rmse FROM monitoring_metrics WHERE model_version = '$model_version' AND $__timeFilter(batch_date) ORDER BY 1"
         }
       ]
     },
@@ -535,7 +535,7 @@
           "format": "time_series",
           "rawQuery": true,
           "editorMode": "code",
-          "rawSql": "SELECT batch_date AS time, share_rows_with_missing FROM monitoring_metrics WHERE $__timeFilter(batch_date) ORDER BY 1"
+          "rawSql": "SELECT batch_date AS time, share_rows_with_missing FROM monitoring_metrics WHERE model_version = '$model_version' AND $__timeFilter(batch_date) ORDER BY 1"
         }
       ]
     },
@@ -603,13 +603,31 @@
           "format": "time_series",
           "rawQuery": true,
           "editorMode": "code",
-          "rawSql": "SELECT batch_date AS time, row_count FROM monitoring_metrics WHERE $__timeFilter(batch_date) ORDER BY 1"
+          "rawSql": "SELECT batch_date AS time, row_count FROM monitoring_metrics WHERE model_version = '$model_version' AND $__timeFilter(batch_date) ORDER BY 1"
         }
       ]
     }
   ],
   "templating": {
-    "list": []
+    "list": [
+      {
+        "name": "model_version",
+        "label": "Model version",
+        "type": "query",
+        "datasource": {
+          "type": "postgres",
+          "uid": "monitoring-postgres"
+        },
+        "query": "SELECT model_version FROM monitoring_metrics GROUP BY 1 ORDER BY max(created_at) DESC",
+        "definition": "SELECT model_version FROM monitoring_metrics GROUP BY 1 ORDER BY max(created_at) DESC",
+        "refresh": 1,
+        "sort": 0,
+        "multi": false,
+        "includeAll": false,
+        "current": {},
+        "hide": 0
+      }
+    ]
   },
   "annotations": {
     "list": []
